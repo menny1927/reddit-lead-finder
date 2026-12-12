@@ -1,29 +1,72 @@
 /**
  * @OnlyCurrentDoc
  *
- * Reddit lead finder: Google Apps Script version. Runs on Google's servers, free.
+ * Lead finder: Google Apps Script version. Runs on Google's servers, free.
  *
- * Every 30 minutes it reads new Reddit posts (public RSS, no Reddit key), keeps
- * the ones where someone asks for software help, scores them with a free AI,
- * adds good ones to the "Leads" tab and posts them to Discord with a draft reply.
- * You post the reply on Reddit yourself.
+ * Every 30 minutes it reads new software projects posted on Freelancer.com
+ * (public API, no key), drops small budgets, scores the rest with a free AI,
+ * adds good ones to the "Leads" tab and posts them to Discord with a draft bid.
+ * You place the bid on Freelancer.com yourself.
+ *
+ * Reddit is built in but switched off (CONFIG.sources.reddit): Reddit turned
+ * off its public RSS feeds in late 2026. It needs Reddit API access to come back.
  *
  * SETUP (in the Google Sheet that should hold your leads)
  *  1. Extensions → Apps Script. Replace ALL code in Code.gs with this file. Save.
  *  2. Project Settings (gear, left) → Script Properties → Add script property:
- *       LLM_API_KEY          your Gemini key (aistudio.google.com/app/apikey)
+ *       LLM_API_KEY          your AI key (e.g. a Cloudflare Workers AI token)
+ *       LLM_BASE_URL         the AI's OpenAI-compatible URL, e.g.
+ *                            https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/v1
+ *       LLM_MODEL            e.g. @cf/meta/llama-3.3-70b-instruct-fp8-fast
  *       DISCORD_WEBHOOK_URL  your Discord channel webhook URL
- *     Optional: LLM_BASE_URL and LLM_MODEL to use another OpenAI-compatible AI.
  *  3. Reload the Sheet. A "Lead finder" menu appears. Click:
  *       Lead finder → Test Discord and AI      (allow the permissions once)
  *       Lead finder → Run now                  (check the Runs tab)
  *       Lead finder → Start schedule           (then it runs by itself)
  *
- * Edit CONFIG below to change subreddits, keywords and your agency profile.
+ * Edit CONFIG below to change sources, budgets, keywords and your agency profile.
  * The "Runs" tab shows what each run did. "Seen" (hidden) remembers handled posts.
  */
 
 const CONFIG = {
+  // Where to look. Reddit stays off until you have Reddit API access.
+  sources: { freelancer: true, reddit: false },
+
+  // Freelancer.com: newest open projects with these skills (Freelancer "job" ids).
+  freelancer: {
+    jobIds: [
+      1031, // Web Development
+      2382, // Web Application
+      613,  // Software Development
+      1088, // Full Stack Development
+      116,  // Software Architecture
+      44,   // Mobile App Development
+      58,   // iPhone
+      59,   // Android
+      1315, // Flutter
+      2695, // SaaS
+      147,  // CRM
+      272,  // ERP
+      502,  // Shopify
+      69,   // WordPress
+      137,  // eCommerce
+      17,   // Website Design
+      3,    // PHP
+      669,  // Laravel
+      759,  // React.js
+      500,  // Node.js
+      2376, // Next.js
+      1087, // API
+      709,  // Database Development
+      1977, // Automation
+      2050, // Zapier
+    ],
+    languages: ['en'],
+    minBudgetUsd: 500,   // fixed-price projects: skip if the top of the budget is lower
+    minHourlyUsd: 20,    // hourly projects: skip if the top hourly rate is lower
+    maxBids: 0,          // skip projects that already have more bids (0 = no limit)
+  },
+
   // Fed to the AI so it knows what you sell. Keep it concrete.
   agencyProfile: `We are a software development agency. We build:
 - websites and landing pages, e-commerce stores
@@ -33,14 +76,14 @@ const CONFIG = {
 - automations and integrations between existing tools (APIs, Zapier/n8n replacements, data sync)
 We work with small businesses, startups and companies that need custom software.`,
 
-  // Subreddits where buyers ask for help. One request each.
+  // Reddit only (off for now). Subreddits where buyers ask for help.
   subreddits: [
     'smallbusiness', 'Entrepreneur', 'startups', 'SaaS', 'sweatystartup',
     'EntrepreneurRideAlong', 'ecommerce', 'nocode', 'forhire', 'hireaprogrammer',
     'CRM', 'Business_Ideas',
   ],
 
-  // Reddit-wide searches, newest first. Use OR to pack phrases into one request.
+  // Reddit only. Reddit-wide searches, newest first.
   searches: [
     '"looking for a developer" OR "need a developer" OR "hire a developer"',
     '"recommend a CRM" OR "custom CRM" OR "build a CRM"',
@@ -51,8 +94,10 @@ We work with small businesses, startups and companies that need custom software.
   maxAgeHours: 24,        // ignore older posts: fresh posts are the whole point
   requestDelayMs: 3000,   // pause between Reddit requests (Reddit rate-limits)
 
-  // Keyword filter (free). A post passes with at least one "intent" phrase AND
-  // one "topic" word (whole words, case-insensitive). Any "exclude" drops it.
+  // Keyword filter (free). A Reddit post passes with at least one "intent" phrase
+  // AND one "topic" word (whole words, case-insensitive). Freelancer.com projects
+  // are buyers by definition, so they only need to pass the budget and "exclude".
+  // Any "exclude" phrase drops a post from either source.
   intent: [
     'looking for', 'recommend', 'recommendation', 'recommendations', 'recommended',
     'suggestion', 'suggestions', 'anyone know', 'anyone used', 'any advice',
@@ -73,7 +118,8 @@ We work with small businesses, startups and companies that need custom software.
     '[for hire]', 'for hire]', 'i built', 'i made', 'i created', 'we built',
     'my agency', 'our agency', "i'm a developer", 'i am a developer', 'dm me for',
     'hire me', 'my portfolio', 'check out my', 'i launched', 'we launched',
-    'show off', 'feedback on my',
+    'show off', 'feedback on my', 'looking for a job', 'looking for new job',
+    'looking for job', 'job seeker', 'my resume', 'my cv',
   ],
 
   minScore: 6,            // AI score (1-10) needed to count as a lead
@@ -85,19 +131,19 @@ We work with small businesses, startups and companies that need custom software.
 
 const DEFAULT_LLM_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai/';
 const DEFAULT_LLM_MODEL = 'gemini-3.5-flash-lite';
-const USER_AGENT = 'google-apps-script:reddit-lead-finder:v1.0 (personal RSS reader)';
+const USER_AGENT = 'google-apps-script:lead-finder:v1.1 (personal reader)';
 const MAX_RUNTIME_MS = 4.5 * 60 * 1000; // Apps Script stops a run at 6 minutes
 const SEEN_KEEP_HOURS = 72;
 const ATOM_NS = 'http://www.w3.org/2005/Atom';
 
 const LEADS_SHEET = 'Leads';
 const LEADS_HEADERS = [
-  'Found at', 'Score', 'Subreddit', 'Title', 'Need', 'Why', 'Author',
+  'Found at', 'Score', 'Source', 'Title', 'Need', 'Why', 'Details',
   'Post', 'Draft reply', 'Status', 'Notes', 'Post ID',
 ];
 const STATUSES = ['new', 'replied', 'in talks', 'won', 'lost', 'skip'];
 const RUNS_SHEET = 'Runs';
-const RUNS_HEADERS = ['Run at', 'Feeds ok', 'Posts', 'New & fresh', 'Keyword matches',
+const RUNS_HEADERS = ['Run at', 'Requests ok', 'Posts', 'New & fresh', 'Keyword matches',
   'AI scored', 'Leads', 'Seconds', 'Notes'];
 const SEEN_SHEET = 'Seen';
 
@@ -155,8 +201,10 @@ function testSetup() {
     lines.push('AI: LLM_API_KEY is not set, so every keyword match will be sent unscored.');
   } else {
     const v = classify_({
-      subreddit: 'smallbusiness', title: 'Need someone to build a booking app for my 2 salons',
-      body: 'Paper calendar is killing us. Budget ~$4k. Any devs or agencies you recommend?',
+      source: 'freelancer', where: 'Freelancer.com', details: '$3,000–5,000 USD fixed · 4 bids',
+      title: 'Booking app for my 2 hair salons',
+      body: 'Paper calendar is killing us. Need online booking, staff calendars and SMS ' +
+        'reminders. Web first, mobile later. Budget about $4k, start this month.',
     }, s);
     lines.push(v
       ? 'AI: OK (' + s.model + ' scored a test post ' + v.score + '/10).'
@@ -190,7 +238,7 @@ function runLeadFinder() {
     const fresh = fetched.posts
       .filter(function (p) { return !seen[p.id] && now - p.created <= maxAgeMs; })
       .sort(function (a, b) { return b.created - a.created; });
-    const matches = fresh.filter(function (p) { return keywordMatch_(p, words); });
+    const matches = fresh.filter(function (p) { return passesFilter_(p, words); });
     const matchIds = {};
     matches.forEach(function (p) { matchIds[p.id] = true; });
     // Posts that failed the keyword filter are done with: never look again.
@@ -215,7 +263,7 @@ function runLeadFinder() {
         verdict = classify_(p, s);
         scored++;
         if (!verdict) continue; // AI failed: leave unseen so the next run retries
-        console.log('[' + verdict.score + '/10] r/' + p.subreddit + ': ' + p.title);
+        console.log('[' + verdict.score + '/10] ' + p.where + ': ' + p.title);
         if (!verdict.is_lead || verdict.score < CONFIG.minScore) {
           seen[p.id] = nowIso;
           continue;
@@ -238,8 +286,8 @@ function runLeadFinder() {
 
     if (fetched.failed === fetched.total) {
       // Throwing makes Google email you a failure summary.
-      throw new Error('Every Reddit feed failed (' + fetched.notes.join('; ') +
-        '). Reddit may be blocking Google\'s servers. See the Runs tab.');
+      throw new Error('Every source request failed (' + fetched.notes.join('; ') +
+        '). See the Runs tab.');
     }
   } finally {
     lock.releaseLock();
@@ -257,9 +305,99 @@ function settings_() {
   };
 }
 
-// ================================================================= Reddit ===
+// ================================================================ Sources ===
 
 function collectPosts_() {
+  const out = { posts: [], total: 0, failed: 0, notes: [] };
+  const add = function (label, res) {
+    out.posts = out.posts.concat(res.posts);
+    out.total += res.total;
+    out.failed += res.failed;
+    res.notes.forEach(function (n) { out.notes.push(label + ' ' + n); });
+  };
+  if (CONFIG.sources.freelancer) add('Freelancer:', collectFreelancer_());
+  if (CONFIG.sources.reddit) add('Reddit:', collectReddit_());
+  return out;
+}
+
+// ============================================================= Freelancer ===
+
+const FREELANCER_API = 'https://www.freelancer.com/api/projects/0.1/projects/active/';
+
+function collectFreelancer_() {
+  const f = CONFIG.freelancer;
+  const params = ['limit=100', 'full_description=true', 'job_details=true']
+    .concat(f.jobIds.map(function (id) { return 'jobs[]=' + encodeURIComponent(id); }))
+    .concat((f.languages || []).map(function (l) { return 'languages[]=' + encodeURIComponent(l); }));
+  const url = FREELANCER_API + '?' + params.join('&');
+  let r;
+  try {
+    r = UrlFetchApp.fetch(url, { headers: { 'User-Agent': USER_AGENT }, muteHttpExceptions: true });
+  } catch (e) {
+    console.log('Freelancer network error: ' + e);
+    return { posts: [], total: 1, failed: 1, notes: ['network: ' + String(e.message || e).slice(0, 80)] };
+  }
+  const code = r.getResponseCode();
+  let data = null;
+  try { data = JSON.parse(r.getContentText()); } catch (e) { /* handled below */ }
+  if (code !== 200 || !data || data.status !== 'success') {
+    const msg = data && data.message ? ': ' + String(data.message).slice(0, 80) : '';
+    console.log('Freelancer HTTP ' + code + msg);
+    return { posts: [], total: 1, failed: 1, notes: ['HTTP ' + code + msg] };
+  }
+  const posts = [];
+  let small = 0;
+  (data.result.projects || []).forEach(function (pr) {
+    if (pr.hireme || pr.nonpublic || pr.deleted || (pr.frontend_project_status &&
+        pr.frontend_project_status !== 'open')) return;
+    const p = freelancerPost_(pr);
+    if (!budgetOk_(p)) { small++; return; }
+    posts.push(p);
+  });
+  const notes = small ? [small + ' under budget'] : [];
+  return { posts: posts, total: 1, failed: 0, notes: notes };
+}
+
+function freelancerPost_(pr) {
+  const cur = pr.currency || {};
+  const rate = Number(cur.exchange_rate) || 0;
+  const b = pr.budget || {};
+  const lo = Number(b.minimum) || 0;
+  const hi = Number(b.maximum) || lo;
+  const hourly = pr.type === 'hourly';
+  const usdLo = Math.round(lo * rate);
+  const usdHi = Math.round(hi * rate);
+  const money = function (n) { return '$' + n.toLocaleString('en-US'); };
+  let budget = rate ? money(usdLo) + (usdHi > usdLo ? '–' + money(usdHi) : '') : '?';
+  budget += hourly ? '/h' : ' fixed';
+  if (cur.code && cur.code !== 'USD') budget += ' (' + cur.code + ')';
+  const bids = pr.bid_stats && pr.bid_stats.bid_count ? pr.bid_stats.bid_count : 0;
+  const skills = (pr.jobs || []).map(function (j) { return j.name; }).filter(String);
+  const created = new Date((pr.time_submitted || pr.submitdate || 0) * 1000);
+  return {
+    id: 'fl_' + pr.id,
+    source: 'freelancer',
+    where: 'Freelancer.com',
+    title: String(pr.title || '').trim(),
+    body: String(pr.description || pr.preview_description || '').replace(/\r/g, '').trim(),
+    url: 'https://www.freelancer.com/projects/' + (pr.seo_url || pr.id),
+    author: '',
+    details: budget + ' · ' + bids + ' bid' + (bids === 1 ? '' : 's'),
+    budgetUsd: usdHi, hourly: hourly, bids: bids, skills: skills,
+    created: isNaN(created.getTime()) || !created.getTime() ? new Date() : created,
+  };
+}
+
+function budgetOk_(p) {
+  const f = CONFIG.freelancer;
+  if (f.maxBids && p.bids > f.maxBids) return false;
+  if (!p.budgetUsd) return true; // unknown budget: let the AI judge it
+  return p.budgetUsd >= (p.hourly ? f.minHourlyUsd : f.minBudgetUsd);
+}
+
+// ================================================================= Reddit ===
+
+function collectReddit_() {
   const urls = CONFIG.subreddits.map(function (s) {
     return 'https://www.reddit.com/r/' + encodeURIComponent(s) + '/new/.rss?limit=100';
   }).concat(CONFIG.searches.map(function (q) {
@@ -346,13 +484,18 @@ function parseFeed_(xml) {
     const stamp = e.getChildText('published', ns) || e.getChildText('updated', ns);
     let created = new Date(stamp);
     if (isNaN(created.getTime())) created = new Date();
+    const sub = cat && cat.getAttribute('term') ? cat.getAttribute('term').getValue() : '';
+    const who = (author ? author.getChildText('name', ns) || '' : '').replace(/^\/u\//, '');
     posts.push({
       id: id,
+      source: 'reddit',
+      where: 'r/' + sub,
       title: decodeEntities_(e.getChildText('title', ns) || '').trim(),
       body: cleanHtml_(e.getChildText('content', ns) || ''),
       url: link && link.getAttribute('href') ? link.getAttribute('href').getValue() : '',
-      subreddit: cat && cat.getAttribute('term') ? cat.getAttribute('term').getValue() : '',
-      author: (author ? author.getChildText('name', ns) || '' : '').replace(/^\/u\//, ''),
+      subreddit: sub,
+      author: who,
+      details: 'u/' + who,
       created: created,
     });
   });
@@ -390,15 +533,17 @@ function compileWords_(words) {
   return new RegExp('(?<!\\w)(?:' + alts + ')(?!\\w)', 'i');
 }
 
-function keywordMatch_(post, words) {
+function passesFilter_(post, words) {
   const t = (post.title + '\n' + post.body).toLowerCase();
   if (words.exclude && words.exclude.test(t)) return false;
+  if (post.source === 'freelancer') return true; // budget was checked when fetched
   return !!(words.intent && words.intent.test(t)) && !!(words.topic && words.topic.test(t));
 }
 
 // ===================================================================== AI ===
 
 function buildPrompt_(post) {
+  if (post.source === 'freelancer') return buildFreelancerPrompt_(post);
   return 'You qualify sales leads for this business:\n' + CONFIG.agencyProfile + '\n\n' +
     'Below is a fresh Reddit post. Decide if the AUTHOR is a potential client: someone\n' +
     'who wants to buy, hire, or get recommendations for software work this business\n' +
@@ -422,6 +567,33 @@ function buildPrompt_(post) {
     'Subreddit: r/' + post.subreddit + '\n' +
     'Title: ' + post.title + '\n' +
     'Body:\n' + ((post.body || '').slice(0, 3000) || '(no body)') + '\n';
+}
+
+function buildFreelancerPrompt_(post) {
+  return 'You qualify sales leads for this business:\n' + CONFIG.agencyProfile + '\n\n' +
+    'Below is a project just posted on Freelancer.com. Decide if it is worth this\n' +
+    'business placing a bid: real software work it does, a budget that fits the scope,\n' +
+    'and a clear enough brief.\n\n' +
+    'Not worth it: people looking for a job or posting their own CV, agencies\n' +
+    'recruiting subcontractors at tiny rates, budget far too small for the scope,\n' +
+    'homework or exam help, fake reviews, scraping or botting that breaks site rules,\n' +
+    'work outside what the business does (pure graphic design, data entry, SEO only).\n\n' +
+    'Reply with JSON only, no other text:\n' +
+    '{\n' +
+    '  "is_lead": true or false,\n' +
+    '  "score": 1-10 (10 = clear scope, budget fits, a client this business can win),\n' +
+    '  "need": "what they need, max 12 words",\n' +
+    '  "reason": "why this score, max 20 words; flag budget vs scope",\n' +
+    '  "reply": "a bid proposal to paste on Freelancer.com: open with their exact need\n' +
+    '            in one line, then how you would approach it (2-3 concrete steps or a\n' +
+    '            relevant point), then one clarifying question. 4-6 sentences, plain\n' +
+    '            and confident, no generic \'I have read your project\' opener, no\n' +
+    '            links, no emojis, no price. Empty string if not a lead."\n' +
+    '}\n\n' +
+    'Budget: ' + (post.details || '?') + '\n' +
+    'Skills: ' + ((post.skills || []).join(', ') || '?') + '\n' +
+    'Title: ' + post.title + '\n' +
+    'Description:\n' + ((post.body || '').slice(0, 3000) || '(no description)') + '\n';
 }
 
 function classify_(post, s) {
@@ -483,12 +655,13 @@ function sendDiscord_(post, verdict, webhookUrl) {
     : post.body.slice(0, 600) + (post.body.length > 600 ? '…' : '');
   const fields = [
     { name: 'Score', value: score === null ? 'keyword match' : score + '/10', inline: true },
-    { name: 'Subreddit', value: 'r/' + post.subreddit, inline: true },
+    { name: 'Source', value: post.where || '?', inline: true },
     { name: 'Posted', value: ageText_(post), inline: true },
   ];
   if (verdict && verdict.reply) {
     const reply = String(verdict.reply).replace(/```/g, "'''").slice(0, 1000);
-    fields.push({ name: '✍️ Draft reply', value: '```\n' + reply + '\n```', inline: false });
+    const label = post.source === 'freelancer' ? '✍️ Draft bid' : '✍️ Draft reply';
+    fields.push({ name: label, value: '```\n' + reply + '\n```', inline: false });
   }
   const payload = {
     embeds: [{
@@ -497,10 +670,10 @@ function sendDiscord_(post, verdict, webhookUrl) {
       description: desc.slice(0, 4000) || '(no text)',
       color: color,
       fields: fields,
-      footer: { text: 'u/' + post.author },
+      footer: { text: (post.details || '').slice(0, 200) || ' ' },
       timestamp: post.created.toISOString(),
     }],
-    allowed_mentions: { parse: [] }, // never let a Reddit post ping @everyone
+    allowed_mentions: { parse: [] }, // never let a post's text ping @everyone
   };
   const url = webhookUrl + (webhookUrl.indexOf('?') >= 0 ? '&' : '?') + 'wait=true';
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -535,9 +708,9 @@ function sendDiscord_(post, verdict, webhookUrl) {
 function leadRow_(post, verdict, foundIso) {
   return {
     id: post.id, found_at: foundIso, score: verdict ? verdict.score : null,
-    subreddit: post.subreddit, title: post.title,
+    source: post.where, details: post.details, title: post.title,
     need: verdict ? verdict.need || '' : '', reason: verdict ? verdict.reason || '' : '',
-    author: post.author, url: post.url, reply: verdict ? verdict.reply || '' : '',
+    url: post.url, reply: verdict ? verdict.reply || '' : '',
   };
 }
 
@@ -554,8 +727,9 @@ function appendLead_(d) {
     sheet.appendRow([
       new Date(d.found_at || Date.now()),
       d.score === null || d.score === undefined ? '' : Number(d.score),
-      safe_('r/' + d.subreddit), safe_(d.title), safe_(d.need), safe_(d.reason),
-      safe_('u/' + d.author), safe_(d.url), safe_(d.reply), 'new', '', safe_(d.id),
+      // The Python version sends subreddit/author instead of source/details.
+      safe_(d.source || 'r/' + d.subreddit), safe_(d.title), safe_(d.need), safe_(d.reason),
+      safe_(d.details || 'u/' + d.author), safe_(d.url), safe_(d.reply), 'new', '', safe_(d.id),
     ]);
     sheet.getRange(sheet.getLastRow(), LEADS_HEADERS.indexOf('Status') + 1).setDataValidation(
       SpreadsheetApp.newDataValidation().requireValueInList(STATUSES, true).build());
@@ -581,11 +755,17 @@ function getSheet_(name, headers, hidden) {
       sheet.setColumnWidth(headers.indexOf('Title') + 1, 320);
       sheet.setColumnWidth(headers.indexOf('Draft reply') + 1, 420);
     }
+  } else {
+    // Older versions named some columns differently; same positions, new names.
+    const top = sheet.getRange(1, 1, 1, headers.length).getValues()[0];
+    if (top.join('|') !== headers.join('|') && top[0] === headers[0]) {
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    }
   }
   return sheet;
 }
 
-// Reddit text is untrusted: a title starting with "=" would run as a formula.
+// Post text is untrusted: a title starting with "=" would run as a formula.
 function safe_(v) {
   const s = v === null || v === undefined ? '' : String(v);
   return /^[=+\-@]/.test(s) ? "'" + s : s;
