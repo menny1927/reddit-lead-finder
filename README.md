@@ -1,44 +1,92 @@
 # Reddit lead finder
 
-Every 20 minutes, GitHub Actions reads new Reddit posts from the subreddits and
-searches in `config.toml`. It keeps posts where someone asks for software help
-(websites, apps, SaaS, CRMs, custom tools) and scores them with a free AI. Good
-ones get posted to a **Discord** channel with a draft reply and logged as a row
-in a **Google Sheet** you can use as a mini CRM. **You post the reply yourself**:
-Reddit bans posting bots.
-
-Cost: $0. It uses Reddit's public RSS feeds (no Reddit API key), a free LLM tier,
-a Discord webhook, a Google Apps Script web app, and free GitHub Actions minutes.
+Finds people on Reddit asking for software help (websites, apps, SaaS, CRMs,
+custom tools), scores them with a free AI, posts good ones to a **Discord**
+channel with a draft reply, and logs each one in a **Google Sheet** you can use
+as a mini CRM. **You post the reply yourself**: Reddit bans posting bots.
 
 ```
 Reddit RSS ──► keyword filter ──► AI score + draft reply ──┬─► Discord ping ──► you reply by hand
   (16 feeds)    (free, cuts ~90%)   (Gemini/Groq free tier)  └─► Google Sheet row (status: new → replied → won)
 ```
 
-## Setup (about 15 minutes)
+Cost: $0, no card anywhere. Reddit's public RSS feeds (no Reddit API key), the
+Gemini free tier, a Discord webhook, and either Google Apps Script or GitHub Actions.
+
+**Two ways to run it. Pick one, not both** (both would send every lead twice):
+
+| | **A. Google Apps Script** (recommended) | **B. GitHub Actions + Python** |
+|---|---|---|
+| Runs on | Google's servers, inside your Sheet | GitHub's servers |
+| Every | 30 min | 20 min |
+| Needs | A Google account | A GitHub account in good billing standing |
+| Code | [`apps_script/LeadFinder.gs`](apps_script/LeadFinder.gs) | [`reddit_leads.py`](reddit_leads.py) + [`config.toml`](config.toml) |
+
+---
+
+## A. Google Apps Script setup (about 10 minutes)
 
 ### 1. Discord webhook (1 min)
 1. In your Discord server, pick or create a channel like `#reddit-leads`.
 2. Channel settings (gear) → **Integrations** → **Webhooks** → **New Webhook** →
-   **Copy Webhook URL**. That URL is the secret `DISCORD_WEBHOOK_URL`.
+   **Copy Webhook URL**. Keep it secret: anyone with it can post in the channel.
 
 Each lead arrives as a card: green = score 8+, yellow = 6–7. React ✅ on the ones
 you've answered so your team doesn't double-reply.
 
+### 2. Gemini key (1 min)
+https://aistudio.google.com/app/apikey → **Create API key** → copy it.
+
+### 3. The Sheet and the script (5 min)
+1. Create a Google Sheet (go to `sheets.new`), name it "Reddit Leads".
+2. Menu **Extensions → Apps Script**. Delete everything in `Code.gs`.
+3. Copy the script to your clipboard and paste it into `Code.gs`, then **Save**:
+   ```bash
+   gh api repos/menny1927/reddit-lead-finder/contents/apps_script/LeadFinder.gs -H "Accept: application/vnd.github.raw" | pbcopy
+   ```
+4. Left sidebar **Project Settings** (gear) → scroll to **Script Properties** →
+   **Add script property**, add two, then **Save script properties**:
+   - `LLM_API_KEY` = your Gemini key
+   - `DISCORD_WEBHOOK_URL` = your Discord webhook URL
+5. Go back to the Sheet and **reload the page**. A **Lead finder** menu appears.
+6. **Lead finder → Test Discord and AI.** Google asks for permission the first
+   time: **Continue** → your account → "Google hasn't verified this app" →
+   **Advanced** → **Go to (project) (unsafe)** → **Allow**. (It's your own script.)
+   Run the test again: you should get a ✅ in Discord and an AI score.
+7. **Lead finder → Run now.** A **Runs** tab appears. `16/16` in *Feeds ok* means
+   Reddit lets Google's servers in. Any leads land in the **Leads** tab and Discord.
+8. **Lead finder → Start schedule.** Done: it now runs every 30 minutes by itself,
+   even with the Sheet closed.
+
+**Tabs:** *Leads* has found at, score, subreddit, title, need, why, author, post
+link, draft reply, **Status** (dropdown: new / replied / in talks / won / lost /
+skip), notes, post id. *Runs* shows what each run did (feeds ok, posts, matches,
+leads, errors). *Seen* is hidden and remembers handled posts.
+
+**Change subreddits, keywords or your agency profile:** edit the `CONFIG` block
+at the top of the script and Save. The next run uses it.
+
+**If Feeds ok shows 0/16 (HTTP 403 or 429):** Reddit is blocking Google's
+servers. Google emails you a failure summary when this happens. Then use option B,
+or run the Python version from your own computer (see "If Reddit blocks" below).
+
+---
+
+## B. GitHub Actions setup (about 15 minutes)
+
+### 1. Discord webhook (1 min)
+Same as option A, step 1. The URL is the secret `DISCORD_WEBHOOK_URL`.
+
 ### 2. Google Sheet (3 min)
-1. Create a new Google Sheet. Menu **Extensions → Apps Script**.
-2. Delete the sample code, paste all of [`sheets_webhook.gs`](sheets_webhook.gs), Save.
-3. **Deploy → New deployment** → gear icon → **Web app**.
+1. Do steps 1–3 of option A's "The Sheet and the script" (paste
+   [`apps_script/LeadFinder.gs`](apps_script/LeadFinder.gs)). Don't start its schedule.
+2. **Deploy → New deployment** → gear icon → **Web app**.
    Execute as: **Me**. Who has access: **Anyone**. Click **Deploy** and allow the
    permissions (Google warns because it's your own unverified script: *Advanced →
    Go to project*).
-4. Copy the **Web app URL** (ends in `/exec`). That's the secret `SHEETS_WEBHOOK_URL`.
+3. Copy the **Web app URL** (ends in `/exec`). That's the secret `SHEETS_WEBHOOK_URL`.
    Opening it in a browser should show `"ok": true`.
 
-The script creates a `Leads` tab with: found at, score, subreddit, title, need,
-why, author, post link, draft reply, **Status** (dropdown: new / replied / in
-talks / won / lost / skip), notes, post id. Update Status as you work leads;
-after a month, filter by subreddit to see which ones actually bring clients.
 Anyone with the URL can add rows (nothing else), so keep it secret.
 
 ### 3. Free AI key
@@ -77,9 +125,9 @@ python reddit_leads.py --dry-run --no-ai     # just see keyword matches
 LLM_API_KEY=... python reddit_leads.py --dry-run   # with AI scoring, nothing sent
 ```
 
-## Tuning
+## Tuning (GitHub version)
 
-Everything is in `config.toml`:
+Everything is in `config.toml` (the Apps Script version has the same settings in `CONFIG`):
 - `agency.profile`: what you sell. The AI judges leads against this.
 - `reddit.subreddits` / `reddit.searches`: where to look. Each entry is one request.
 - `filter.intent` / `filter.topic` / `filter.exclude`: the free first filter.
@@ -89,18 +137,19 @@ Everything is in `config.toml`:
 After a week, look at what came through. Add the phrases real buyers used, and
 drop subreddits that only ever produce sellers.
 
-## How it behaves
+## How it behaves (both versions)
 
 - Only posts from the last 24 hours (`max_age_hours`) are considered.
-- Each post is handled once. Handled post ids are kept for 7 days in the GitHub
-  Actions cache (`state/seen.json`), so no commits pile up in the repo. If the
-  cache is ever lost, you may get a few repeat alerts, nothing worse.
+- Each post is handled once. Handled post ids are remembered in the GitHub
+  Actions cache (`state/seen.json`), or the hidden *Seen* tab in Apps Script.
+  If that is ever lost, you may get a few repeat alerts, nothing worse.
 - If the AI fails for a post, or neither Discord nor the Sheet accepts it, that
   post is retried next run. If only one of them fails, the log says so and the
   post is not retried (the other already has it).
-- If **every** Reddit feed fails, the run is marked failed and GitHub emails you.
+- If **every** Reddit feed fails, the run is marked failed and GitHub or Google
+  emails you.
 
-## If Reddit blocks GitHub
+## If Reddit blocks GitHub or Google
 
 Reddit rate-limits and sometimes blocks cloud servers. If runs keep showing
 `HTTP 403` / `429` for every feed:

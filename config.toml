@@ -73,7 +73,7 @@ exclude = [
 
 [ai]
 # Stage 2: the AI scores each post that survived the keyword filter.
-# Posts scoring at or above this are sent to Telegram.
+# Posts scoring at or above this are sent to Discord / the Sheet / Telegram.
 min_score = 6
-# Safety cap per run (AI calls, or Telegram messages with AI off).
+# Safety cap per run (AI calls, or leads sent with AI off).
 max_posts_per_run = 40
