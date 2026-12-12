@@ -1,0 +1,79 @@
+# Reddit lead finder: what to watch and what counts as a lead.
+# Edit freely; the script reads this on every run.
+
+[agency]
+# Fed to the AI so it knows what you sell. Keep it concrete.
+profile = """
+We are a software development agency. We build:
+- websites and landing pages, e-commerce stores
+- custom web apps and mobile apps
+- SaaS products and MVPs for founders
+- CRMs, ERPs, dashboards and internal tools tailored to a company or vertical
+- automations and integrations between existing tools (APIs, Zapier/n8n replacements, data sync)
+We work with small businesses, startups and companies that need custom software.
+"""
+
+[reddit]
+# Subreddits where buyers ask for help. One request each, so keep the list focused.
+subreddits = [
+  "smallbusiness",
+  "Entrepreneur",
+  "startups",
+  "SaaS",
+  "sweatystartup",
+  "EntrepreneurRideAlong",
+  "ecommerce",
+  "nocode",
+  "forhire",
+  "hireaprogrammer",
+  "CRM",
+  "Business_Ideas",
+]
+
+# Reddit-wide searches (newest first). Use OR to pack phrases into one request.
+searches = [
+  '"looking for a developer" OR "need a developer" OR "hire a developer"',
+  '"recommend a CRM" OR "custom CRM" OR "build a CRM"',
+  '"build an app" OR "build my app" OR "develop an app" OR "app developer"',
+  '"web developer" OR "website developer" OR "need a website"',
+]
+
+# Ignore posts older than this. Fresh posts are the whole point.
+max_age_hours = 24
+# Pause between Reddit requests. Reddit rate-limits hard; don't go below 3.
+request_delay_seconds = 4
+
+[filter]
+# Stage 1 is a free keyword filter. A post passes when it contains at least one
+# "intent" phrase AND at least one "topic" word (title + body, case-insensitive,
+# whole words only: "app" matches "app" but not "happy").
+intent = [
+  "looking for", "recommend", "recommendation", "recommendations", "recommended",
+  "suggestion", "suggestions", "anyone know",
+  "anyone used", "any advice", "need a", "need an", "need someone", "need help",
+  "hire", "hiring", "who can", "where can i find", "where do i find", "how do i find",
+  "best way to", "should i use", "what do you use", "budget", "quote", "[hiring]",
+  "willing to pay", "paid", "outsource",
+]
+topic = [
+  "developer", "developers", "dev", "programmer", "agency", "freelancer", "freelancers",
+  "website", "websites", "web site",
+  "web app", "webapp", "app", "apps", "mobile app", "ios", "android", "saas", "mvp",
+  "software", "crm", "erp", "dashboard", "internal tool", "automation", "automate",
+  "integration", "api", "shopify", "wordpress", "e-commerce", "ecommerce",
+  "platform", "portal", "booking system", "inventory system", "database",
+]
+# Posts containing any of these are dropped before the AI sees them (sellers, promos).
+exclude = [
+  "[for hire]", "for hire]", "i built", "i made", "i created", "we built",
+  "my agency", "our agency", "i'm a developer", "i am a developer", "dm me for",
+  "hire me", "my portfolio", "check out my", "i launched", "we launched",
+  "show off", "feedback on my",
+]
+
+[ai]
+# Stage 2: the AI scores each post that survived the keyword filter.
+# Posts scoring at or above this are sent to Telegram.
+min_score = 6
+# Safety cap per run (AI calls, or Telegram messages with AI off).
+max_posts_per_run = 40
